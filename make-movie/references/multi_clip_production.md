@@ -61,7 +61,9 @@ For longer scripts spanning multiple acts and/or scenes, **organize `keyframes/`
 │   │       └── 09_S09_<slug>.mp4 ...
 │   └── act2/ ...
 ├── clips_hero/                     # Mirror the exact act/scene subfolder & filename structure for 1-click NLE relink!
-├── previews/                       # Stitched act1_preview.mp4, act2_preview.mp4, full_episode_preview.mp4
+├── clips_previz/                   # Per-scene previz clips + <scene>_previz_preview.mp4
+├── clips_draft/                    # Per-scene draft clips + <scene>_draft_preview.mp4
+├── clips_hero/                     # Per-scene hero clips + <scene>_hero_preview.mp4
 ├── score.md                        # Optional cue sheet (tempo/meter/key/mood/silence gaps)
 ├── render_log.json                 # Accepted-take metadata: {shot, seed, workflow_path, mode, duration}
 └── edit_order.md                   # Master assembly sheet linking directly to each clip's act/scene path
