@@ -81,21 +81,23 @@ Store generation weights in either `ComfyUI/models/` or `%USERPROFILE%\ComfyUI-S
 | `diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors` | 20.0 GB | Primary `Ref2VA` video+audio UNet (pruned INT8 for 16 GB VRAM). |
 | `diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors` | 20.0 GB | Primary `FL2VA` / `I2VA` video+audio UNet (pruned INT8). |
 | `loras/pika_h3_flex_ref2va_v1_bf16.safetensors` | 1.87 GB | Pika H3 Flex 6-step distilled LoRA for fast `Ref2VA` drafts (`CFG 1.0`). |
-| `loras/pika_h3_flex_fl2va_v1_bf16.safetensors` | 1.87 GB | Pika H3 Flex 6-step distilled LoRA for fast `FL2VA` drafts. |
+| `loras/pika_h3_flex_fl2va_v1_bf16.safetensors` | 1.87 GB | Pika H3 Flex 6-step distilled LoRA for fast `FL2VA` / `I2VA` drafts and `previz` quick iteration. |
+| `loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors` | 1.82 GB | MiniMax H3 4-step Turbo LoRA for `Ref2VA` `previz` quick iteration (`0.25–0.35 MP`, `clips_previz/`). |
 | `loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` | 1.87 GB | MiniMax H3 8-step Turbo LoRA for `video_minimax_h3_i2v` / `FL2VA`. |
 | `text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | 15.0 GB | MiniMax H3 Qwen3-VL 32B multimodal text encoder (NVFP4 AWQ). |
 | `vae/minimax_h3_video_vae_int8_convrot.safetensors` | 2.68 GB | **Required daily-driver** INT8 Video VAE (prevents `VAEDecode` OOMs on 16 GB VRAM). |
 | `vae/minimax_h3_audio_vae_fp32.safetensors` | 577 MB | MiniMax H3 synchronized Audio VAE. |
 
-*(Optional Base/Experimental H3 weights: `vae/minimax_h3_video_vae_fp16.safetensors` [4.97 GB, short hero passes], `loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors` [1.87 GB, experimental 4-step].)*
+*(Optional Base/Hero H3 weights for 128 GB RAM systems: `diffusion_models/minimax_h3_*_pruned_bf16.safetensors` [~40.2 GB, final hero DiT], `text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors` [~27.1 GB] or `_bf16` [~51.5 GB, hero text encoder — runs once per shot], `vae/minimax_h3_video_vae_fp16.safetensors` [4.85 GB, hero video decode]. Optional speedup: compatible `sageattention` build for Ada/RTX 4080.)*
 
 ### B. Hero Upscaling & Restoration (Recommended)
 
 | Folder / Filename | Approx. Size | Role |
 | :--- | :---: | :--- |
 | `latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors` | 659 MB | H3-native 3D-conv latent upscaler (`MiniMaxH3LatentUpscaleWithModel`). |
-| `diffusion_models/seedvr2_3b_int8_convrot.safetensors` | 3.30 GB | Pixel-space video restoration upscaler (`utility_seedvr2_3b_int8_upscale_video`). |
-| `vae/seedvr2_ema_vae_fp16.safetensors` | 478 MB | Companion EMA VAE for SeedVR2 3B. |
+| `diffusion_models/seedvr2_7b_int8_convrot.safetensors` | 7.76 GB | **Default hero** pixel-space video restoration upscaler. |
+| `diffusion_models/seedvr2_3b_int8_convrot.safetensors` | 3.22 GB | Fast fallback pixel-space video restoration upscaler (`utility_seedvr2_3b_int8_upscale_video`). |
+| `vae/seedvr2_ema_vae_fp16.safetensors` | 478 MB | Companion EMA VAE for SeedVR2 7B / 3B. |
 
 ### C. Consistency QA & Continuity Auditing Models (Required for Automated QA Loop)
 

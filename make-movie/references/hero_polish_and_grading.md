@@ -3,7 +3,7 @@
 Reusable local post-production and VFX patterns learned from live-action cinema productions on RTX 4080.
 
 ## 1. Eliminating SeedVR2 "Cartoonish" Over-Sharpening (Filmic Optical-Blend)
-Current upstream `seedvr2_3b_int8_convrot.safetensors` over-sharpens micro-contrast and edges on live-action footage, creating an illustrative/cartoon look if used raw.
+Use **`seedvr2_7b_int8_convrot.safetensors`** (default hero upscaler; fast fallback: `seedvr2_3b_int8_convrot.safetensors`) + `seedvr2_ema_vae_fp16.safetensors`. Current upstream SeedVR2 models over-sharpen micro-contrast and edges on live-action footage, creating an illustrative/cartoon look if used raw.
 - **Fix:** Scale both the `0.6 MP` draft and the `2×` SeedVR2 output to `1920×1080` (Lanczos crop), linearly blend **`60%` Draft + `40%` SeedVR2** in `gbrp`, and add subtle temporal 35mm grain (`noise=c0s=5:c0f=t+u:c1s=1:c1f=t+u`) with `-c:a copy`.
 - **Latent upscaler caveat:** Never run `MiniMaxH3LatentUpscaleWithModel` standalone without a Stage 2 H3 low-noise diffusion refinement pass (direct decode produces localized color smudges).
 
