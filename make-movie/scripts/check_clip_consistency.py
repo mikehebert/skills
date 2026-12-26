@@ -255,10 +255,10 @@ class ModelSuite:
             torch.cuda.empty_cache()
 
 
-def compute_raft_warp_error(frames: List[np.ndarray], suite: ModelSuite, max_pairs: int = 24) -> Tuple[float, float]:
-    """Return (mean_warp_error, max_warp_error) using RAFT-Small optical flow."""
+def compute_raft_warp_error(frames: List[np.ndarray], suite: ModelSuite, max_pairs: int = 24) -> Tuple[float, float, float, float, float]:
+    """Return (mean_warp_error, max_warp_error, flow_vx_mean, flow_vy_mean, flow_mag_mean) using RAFT-Small optical flow."""
     if len(frames) < 2:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0, 0.0, 0.0
     raft = suite.raft()
     device = suite.device
 
@@ -280,6 +280,7 @@ def compute_raft_warp_error(frames: List[np.ndarray], suite: ModelSuite, max_pai
     )
 
     errs = []
+    vxs, vys, mags = [], [], []
     with torch.no_grad():
         for i in pair_idxs:
             f1 = cv2.resize(frames[i], (tw, th), interpolation=cv2.INTER_AREA)
@@ -288,8 +289,12 @@ def compute_raft_warp_error(frames: List[np.ndarray], suite: ModelSuite, max_pai
             t2 = torch.from_numpy(f2).permute(2, 0, 1).unsqueeze(0).float().to(device) / 255.0
             # RAFT expects [-1, 1]
             flow = raft(t1 * 2.0 - 1.0, t2 * 2.0 - 1.0)[-1]  # [1, 2, H, W]
-            gx = 2.0 * ((xx + flow[0, 0]) / max(tw - 1, 1)) - 1.0
-            gy = 2.0 * ((yy + flow[0, 1]) / max(th - 1, 1)) - 1.0
+            fx, fy = flow[0, 0], flow[0, 1]
+            vxs.append(float(fx.mean().item()))
+            vys.append(float(fy.mean().item()))
+            mags.append(float(torch.sqrt(fx * fx + fy * fy).mean().item()))
+            gx = 2.0 * ((xx + fx) / max(tw - 1, 1)) - 1.0
+            gy = 2.0 * ((yy + fy) / max(th - 1, 1)) - 1.0
             grid = torch.stack((gx, gy), dim=-1).unsqueeze(0)
             valid = (gx >= -1.0) & (gx <= 1.0) & (gy >= -1.0) & (gy <= 1.0)
             warped_t2 = F.grid_sample(t2, grid, mode="bilinear", padding_mode="border", align_corners=True)
@@ -299,7 +304,13 @@ def compute_raft_warp_error(frames: List[np.ndarray], suite: ModelSuite, max_pai
             else:
                 errs.append(float(diff.mean().item()))
 
-    return float(np.mean(errs)), float(np.max(errs))
+    return (
+        float(np.mean(errs)),
+        float(np.max(errs)),
+        float(np.mean(vxs)),
+        float(np.mean(vys)),
+        float(np.mean(mags)),
+    )
 
 
 def compute_lpips_pair(img1: np.ndarray, img2: np.ndarray, suite: ModelSuite) -> float:
@@ -425,11 +436,92 @@ def save_boundary_strip(img_a: np.ndarray, img_b: np.ndarray, label_a: str, labe
     cv2.imwrite(str(out_path), bgr)
 
 
+def _format_rubric_suffix(rubric_checks: Optional[List[str]]) -> str:
+    if not rubric_checks:
+        return ""
+    lines = "\n".join(f"  - {c}" for c in rubric_checks)
+    return f"\nAdditionally check these project-specific invariants:\n{lines}\n"
+
+
+def _ollama_encode_pil(im: Image.Image) -> str:
+    import base64
+    import io
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=90)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def run_ollama_vlm_audit(
+    model_name: str,
+    ollama_url: str,
+    clip_tasks: List[Dict[str, Any]],
+    cut_tasks: List[Dict[str, Any]],
+    rubric_checks: Optional[List[str]] = None,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Run local Ollama VLM (e.g. qwen3-vl:30b-a3b) to audit clips and cut boundaries."""
+    import requests
+    if not clip_tasks and not cut_tasks:
+        return {}, {}
+    url = ollama_url.rstrip("/")
+    rubric_txt = _format_rubric_suffix(rubric_checks)
+
+    def ask(pil_images: List[Image.Image], prompt_text: str) -> str:
+        payload = {
+            "model": model_name,
+            "stream": False,
+            "think": False,
+            "messages": [{
+                "role": "user",
+                "content": prompt_text,
+                "images": [_ollama_encode_pil(im) for im in pil_images],
+            }],
+            "options": {"temperature": 0.1, "num_predict": 4096, "num_ctx": 8192},
+        }
+        r = requests.post(f"{url}/api/chat", json=payload, timeout=240)
+        r.raise_for_status()
+        msg = r.json().get("message", {})
+        return (msg.get("content") or msg.get("thinking") or "").strip()
+
+    clip_notes: Dict[str, str] = {}
+    for task in clip_tasks:
+        frames = task["frames"]
+        idxs = np.linspace(0, len(frames) - 1, min(6, len(frames)), dtype=int)
+        pils = [Image.fromarray(frames[i]).resize((512, int(round(512 * frames[i].shape[0] / frames[i].shape[1])))) for i in idxs]
+        prompt = (
+            "You are a strict film-post continuity QC supervisor auditing sequential frames from ONE AI-generated video clip. "
+            "Check for: (1) character face/wardrobe/body morphing or extra limbs, (2) unintended mid-clip hard cut or backdrop swap, "
+            "(3) prop teleportation/disappearance, (4) severe flicker/lighting jumps."
+            f"{rubric_txt} "
+            "Start with exactly 'VERDICT: PASS', 'VERDICT: WARN', or 'VERDICT: FAIL', followed by 2-4 concise bullet points citing frame numbers (1-indexed)."
+        )
+        print(f"  [Ollama VLM:{model_name}] Auditing clip {task['shot']} ({len(pils)} frames)...", flush=True)
+        clip_notes[task["shot"]] = ask(pils, prompt)
+
+    cut_notes: Dict[str, str] = {}
+    for task in cut_tasks:
+        img_a, img_b = task["img_a"], task["img_b"]
+        pils = [
+            Image.fromarray(img_a).resize((512, int(round(512 * img_a.shape[0] / img_a.shape[1])))),
+            Image.fromarray(img_b).resize((512, int(round(512 * img_b.shape[0] / img_b.shape[1])))),
+        ]
+        prompt = (
+            "You are a strict film continuity supervisor comparing Image 1 (last frame of Shot A) and Image 2 (first frame of Shot B). "
+            "Check for: (1) character identity/wardrobe/prop continuity, (2) color/lighting/palette mismatch, "
+            "(3) accidental jump-cut (if camera framing is nearly identical with minor shifts instead of a clean contrasting cut). "
+            "Start with 'VERDICT: PASS', 'VERDICT: WARN', or 'VERDICT: FAIL', followed by 2-3 concise bullet points."
+        )
+        print(f"  [Ollama VLM:{model_name}] Auditing cut {task['pair']}...", flush=True)
+        cut_notes[task["pair"]] = ask(pils, prompt)
+
+    return clip_notes, cut_notes
+
+
 def run_local_vlm_audit(
     vlm_dir: Path,
     clip_tasks: List[Dict[str, Any]],
     cut_tasks: List[Dict[str, Any]],
     device: torch.device,
+    rubric_checks: Optional[List[str]] = None,
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Run local Qwen3-VL-8B-Instruct-FP8 to audit flagged clips and cut boundaries."""
     if not clip_tasks and not cut_tasks:
@@ -464,6 +556,7 @@ def run_local_vlm_audit(
         trimmed = out_ids[:, inputs.input_ids.shape[1]:]
         return processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
 
+    rubric_txt = _format_rubric_suffix(rubric_checks)
     clip_notes: Dict[str, str] = {}
     for task in clip_tasks:
         frames = task["frames"]
@@ -472,7 +565,8 @@ def run_local_vlm_audit(
         prompt = (
             "You are a strict film-post continuity QC supervisor auditing sequential frames from ONE AI-generated video clip. "
             "Check for: (1) character face/wardrobe/body morphing or extra limbs, (2) unintended mid-clip hard cut or backdrop swap, "
-            "(3) prop teleportation/disappearance, (4) severe flicker/lighting jumps. "
+            "(3) prop teleportation/disappearance, (4) severe flicker/lighting jumps."
+            f"{rubric_txt} "
             "Start with exactly 'VERDICT: PASS', 'VERDICT: WARN', or 'VERDICT: FAIL', followed by 2-4 concise bullet points citing frame numbers (1-indexed)."
         )
         print(f"  [VLM] Auditing clip {task['shot']} ({len(pils)} frames)...", flush=True)
@@ -512,8 +606,8 @@ def evaluate_clip(
     shot = clip_info["shot"]
     frames, fps, total_frames = read_video_frames(path, max_frames=max_frames)
 
-    # 1. RAFT optical-flow warping error + luminance flicker
-    warp_mean, warp_max = compute_raft_warp_error(frames, suite)
+    # 1. RAFT optical-flow warping error + directional flow + luminance flicker
+    warp_mean, warp_max, flow_vx, flow_vy, flow_mag = compute_raft_warp_error(frames, suite)
     luma_flicker, mean_lab = compute_luma_and_lab(frames)
 
     # 2. Frame-to-frame LPIPS to detect unintended mid-clip hard cuts
@@ -660,6 +754,10 @@ def evaluate_clip(
         "metrics": {
             "raft_warp_mean": round(warp_mean, 4),
             "raft_warp_max": round(warp_max, 4),
+            "flow_vx_mean": round(flow_vx, 3),
+            "flow_vy_mean": round(flow_vy, 3),
+            "flow_mag_mean": round(flow_mag, 3),
+            "lab_mean": [round(float(x), 2) for x in mean_lab],
             "luma_flicker": round(luma_flicker, 4),
             "max_step_lpips": round(max_step_lpips, 3),
             "dino_intra_mean": round(dino_intra_mean, 3),
@@ -751,7 +849,12 @@ def main():
     parser.add_argument("--continuous", action="store_true", help="Treat consecutive clips as continuous unbroken takes rather than editorial cuts")
     parser.add_argument("--no-face", action="store_true", help="Skip InsightFace checks (useful for non-human/abstract/stylized projects)")
     parser.add_argument("--max-frames", type=int, default=36, help="Max sampled frames per clip (default: 36)")
-    parser.add_argument("--run-vlm", choices=["off", "flagged", "all"], default="off", help="Run local Qwen3-VL-8B-Instruct-FP8 semantic audit")
+    parser.add_argument("--run-vlm", choices=["off", "flagged", "all"], default="off", help="Run local VLM semantic audit")
+    parser.add_argument("--vlm-backend", choices=["auto", "ollama", "transformers"], default="auto", help="VLM backend (auto prefers Ollama if running)")
+    parser.add_argument("--ollama-model", default="qwen3-vl:8b", help="Ollama vision model tag")
+    parser.add_argument("--ollama-url", default=os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434"), help="Ollama server URL")
+    parser.add_argument("--rubric", help="Optional JSON rubric file with project-specific vlm_checks")
+    parser.add_argument("--rubric-key", help="Section key inside --rubric JSON")
     parser.add_argument("--vlm-model-dir", default=str(DEFAULT_VLM_DIR), help="Path to local Qwen3-VL model folder")
     parser.add_argument("--insightface-root", default=str(DEFAULT_INSIGHTFACE_ROOT), help="InsightFace models root directory")
     parser.add_argument("--cut-boundary-dir", help="Optional directory to save side-by-side Last(N)|First(N+1) PNGs")
@@ -892,10 +995,15 @@ def main():
             "recommended_fixes": fixes,
         })
 
-    # Optional local Qwen3-VL semantic audit (unload metric models first to free VRAM!)
+    # Optional local VLM semantic audit (unload metric models first to free VRAM!)
     if args.run_vlm != "off":
+        rubric_checks: Optional[List[str]] = None
+        if args.rubric:
+            rdata = json.loads(Path(args.rubric).read_text(encoding="utf-8"))
+            section = rdata.get(args.rubric_key, {}) if args.rubric_key else rdata
+            if isinstance(section, dict):
+                rubric_checks = section.get("vlm_checks") or None
         suite.unload_all()
-        vlm_device = pick_device(args.device, min_free_gb=9.5)
         vlm_clips = []
         for res, frs in zip(clip_results, clip_frames_cache):
             if args.run_vlm == "all" or res["status"] != "PASS":
@@ -908,7 +1016,25 @@ def main():
                     "img_a": clip_frames_cache[idx_c][-1],
                     "img_b": clip_frames_cache[idx_c + 1][0],
                 })
-        c_notes, k_notes = run_local_vlm_audit(Path(args.vlm_model_dir), vlm_clips, vlm_cuts, vlm_device)
+        use_ollama = False
+        if args.vlm_backend in ("auto", "ollama"):
+            try:
+                import requests
+                r = requests.get(f"{args.ollama_url.rstrip('/')}/api/tags", timeout=2.0)
+                if r.status_code == 200:
+                    models = [m.get("name", "") for m in r.json().get("models", [])]
+                    if any(m == args.ollama_model or m.startswith(args.ollama_model.split(":")[0]) for m in models):
+                        use_ollama = True
+                    elif args.vlm_backend == "ollama":
+                        print(f"[WARN] Ollama model '{args.ollama_model}' not found; available: {models}", file=sys.stderr)
+            except Exception:
+                if args.vlm_backend == "ollama":
+                    print(f"[WARN] Ollama not reachable at {args.ollama_url}; falling back to Transformers.", file=sys.stderr)
+        if use_ollama:
+            c_notes, k_notes = run_ollama_vlm_audit(args.ollama_model, args.ollama_url, vlm_clips, vlm_cuts, rubric_checks=rubric_checks)
+        else:
+            vlm_device = pick_device(args.device, min_free_gb=9.5)
+            c_notes, k_notes = run_local_vlm_audit(Path(args.vlm_model_dir), vlm_clips, vlm_cuts, vlm_device, rubric_checks=rubric_checks)
         for res in clip_results:
             if res["shot"] in c_notes:
                 res["vlm_audit"] = c_notes[res["shot"]]
