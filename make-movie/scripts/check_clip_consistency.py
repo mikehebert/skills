@@ -443,12 +443,36 @@ def _format_rubric_suffix(rubric_checks: Optional[List[str]]) -> str:
     return f"\nAdditionally check these project-specific invariants:\n{lines}\n"
 
 
-def _ollama_encode_pil(im: Image.Image) -> str:
+def _ollama_encode_pil(im: Image.Image, max_side: Optional[int] = None) -> str:
     import base64
     import io
+    work = im
+    if max_side and max(im.size) > max_side:
+        scale = max_side / float(max(im.size))
+        work = im.resize((max(1, int(round(im.width * scale))), max(1, int(round(im.height * scale)))), Image.LANCZOS)
     buf = io.BytesIO()
-    im.save(buf, format="JPEG", quality=90)
+    work.save(buf, format="JPEG", quality=90)
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _tile_frames_grid(pil_images: List[Image.Image], cols: int = 3, cell_w: int = 448) -> Image.Image:
+    """Composite multiple frames into one numbered grid image to minimize Ollama vision tokens."""
+    from PIL import ImageDraw
+    if not pil_images:
+        return Image.new("RGB", (cell_w, cell_w))
+    cell_h = max(1, int(round(cell_w * pil_images[0].height / max(1, pil_images[0].width))))
+    rows = int(math.ceil(len(pil_images) / float(cols)))
+    bar = 22
+    canvas = Image.new("RGB", (cols * cell_w + (cols - 1) * 4, rows * (cell_h + bar) + (rows - 1) * 4), (18, 18, 20))
+    draw = ImageDraw.Draw(canvas)
+    for idx, im in enumerate(pil_images):
+        r, c = divmod(idx, cols)
+        x0 = c * (cell_w + 4)
+        y0 = r * (cell_h + bar + 4)
+        resized = im.resize((cell_w, cell_h), Image.LANCZOS)
+        canvas.paste(resized, (x0, y0 + bar))
+        draw.text((x0 + 6, y0 + 4), f"Frame {idx + 1}", fill=(240, 240, 240))
+    return canvas
 
 
 def run_ollama_vlm_audit(
@@ -458,14 +482,14 @@ def run_ollama_vlm_audit(
     cut_tasks: List[Dict[str, Any]],
     rubric_checks: Optional[List[str]] = None,
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
-    """Run local Ollama VLM (e.g. qwen3-vl:30b-a3b) to audit clips and cut boundaries."""
+    """Run local Ollama VLM (default qwen3-vl:8b) using single-grid sheets to audit clips and cuts."""
     import requests
     if not clip_tasks and not cut_tasks:
         return {}, {}
     url = ollama_url.rstrip("/")
     rubric_txt = _format_rubric_suffix(rubric_checks)
 
-    def ask(pil_images: List[Image.Image], prompt_text: str) -> str:
+    def ask(grid_img: Image.Image, prompt_text: str) -> str:
         payload = {
             "model": model_name,
             "stream": False,
@@ -473,9 +497,9 @@ def run_ollama_vlm_audit(
             "messages": [{
                 "role": "user",
                 "content": prompt_text,
-                "images": [_ollama_encode_pil(im) for im in pil_images],
+                "images": [_ollama_encode_pil(grid_img, max_side=1344)],
             }],
-            "options": {"temperature": 0.1, "num_predict": 4096, "num_ctx": 8192},
+            "options": {"temperature": 0.1, "num_predict": 2048, "num_ctx": 8192},
         }
         r = requests.post(f"{url}/api/chat", json=payload, timeout=240)
         r.raise_for_status()
@@ -486,32 +510,30 @@ def run_ollama_vlm_audit(
     for task in clip_tasks:
         frames = task["frames"]
         idxs = np.linspace(0, len(frames) - 1, min(6, len(frames)), dtype=int)
-        pils = [Image.fromarray(frames[i]).resize((512, int(round(512 * frames[i].shape[0] / frames[i].shape[1])))) for i in idxs]
+        pils = [Image.fromarray(frames[i]) for i in idxs]
+        grid = _tile_frames_grid(pils, cols=3, cell_w=448)
         prompt = (
-            "You are a strict film-post continuity QC supervisor auditing sequential frames from ONE AI-generated video clip. "
+            "You are a strict film-post continuity QC supervisor auditing a 3x2 grid of 6 sequential frames (Frame 1..Frame 6) from ONE AI-generated video clip. "
             "Check for: (1) character face/wardrobe/body morphing or extra limbs, (2) unintended mid-clip hard cut or backdrop swap, "
             "(3) prop teleportation/disappearance, (4) severe flicker/lighting jumps."
             f"{rubric_txt} "
-            "Start with exactly 'VERDICT: PASS', 'VERDICT: WARN', or 'VERDICT: FAIL', followed by 2-4 concise bullet points citing frame numbers (1-indexed)."
+            "Start with exactly 'VERDICT: PASS', 'VERDICT: WARN', or 'VERDICT: FAIL', followed by 2-4 concise bullet points citing Frame 1..6."
         )
-        print(f"  [Ollama VLM:{model_name}] Auditing clip {task['shot']} ({len(pils)} frames)...", flush=True)
-        clip_notes[task["shot"]] = ask(pils, prompt)
+        print(f"  [Ollama VLM:{model_name}] Auditing clip {task['shot']} (3x2 grid of {len(pils)} frames)...", flush=True)
+        clip_notes[task["shot"]] = ask(grid, prompt)
 
     cut_notes: Dict[str, str] = {}
     for task in cut_tasks:
         img_a, img_b = task["img_a"], task["img_b"]
-        pils = [
-            Image.fromarray(img_a).resize((512, int(round(512 * img_a.shape[0] / img_a.shape[1])))),
-            Image.fromarray(img_b).resize((512, int(round(512 * img_b.shape[0] / img_b.shape[1])))),
-        ]
+        grid = _tile_frames_grid([Image.fromarray(img_a), Image.fromarray(img_b)], cols=2, cell_w=512)
         prompt = (
-            "You are a strict film continuity supervisor comparing Image 1 (last frame of Shot A) and Image 2 (first frame of Shot B). "
+            "You are a strict film continuity supervisor comparing Frame 1 (last frame of Shot A, left) and Frame 2 (first frame of Shot B, right). "
             "Check for: (1) character identity/wardrobe/prop continuity, (2) color/lighting/palette mismatch, "
             "(3) accidental jump-cut (if camera framing is nearly identical with minor shifts instead of a clean contrasting cut). "
             "Start with 'VERDICT: PASS', 'VERDICT: WARN', or 'VERDICT: FAIL', followed by 2-3 concise bullet points."
         )
         print(f"  [Ollama VLM:{model_name}] Auditing cut {task['pair']}...", flush=True)
-        cut_notes[task["pair"]] = ask(pils, prompt)
+        cut_notes[task["pair"]] = ask(grid, prompt)
 
     return clip_notes, cut_notes
 
@@ -1017,22 +1039,39 @@ def main():
                     "img_b": clip_frames_cache[idx_c + 1][0],
                 })
         use_ollama = False
+        resolved_ollama_model = args.ollama_model
         if args.vlm_backend in ("auto", "ollama"):
             try:
                 import requests
                 r = requests.get(f"{args.ollama_url.rstrip('/')}/api/tags", timeout=2.0)
                 if r.status_code == 200:
                     models = [m.get("name", "") for m in r.json().get("models", [])]
-                    if any(m == args.ollama_model or m.startswith(args.ollama_model.split(":")[0]) for m in models):
+                    if args.ollama_model in models:
                         use_ollama = True
-                    elif args.vlm_backend == "ollama":
-                        print(f"[WARN] Ollama model '{args.ollama_model}' not found; available: {models}", file=sys.stderr)
+                    else:
+                        # Prefer VRAM-resident 8b/4b vision tags in auto mode rather than RAM-spilled 30b models
+                        fast_matches = [m for m in models if m.startswith(args.ollama_model.split(":")[0]) and any(t in m for t in ("8b", "4b", "7b"))]
+                        any_matches = [m for m in models if m.startswith(args.ollama_model.split(":")[0])]
+                        if fast_matches:
+                            resolved_ollama_model = fast_matches[0]
+                            use_ollama = True
+                        elif args.vlm_backend == "ollama" and any_matches:
+                            resolved_ollama_model = any_matches[0]
+                            use_ollama = True
+                        elif args.vlm_backend == "ollama":
+                            print(f"[WARN] Ollama model '{args.ollama_model}' not found; available: {models}", file=sys.stderr)
             except Exception:
                 if args.vlm_backend == "ollama":
                     print(f"[WARN] Ollama not reachable at {args.ollama_url}; falling back to Transformers.", file=sys.stderr)
+        c_notes: Dict[str, str] = {}
+        k_notes: Dict[str, str] = {}
         if use_ollama:
-            c_notes, k_notes = run_ollama_vlm_audit(args.ollama_model, args.ollama_url, vlm_clips, vlm_cuts, rubric_checks=rubric_checks)
-        else:
+            try:
+                c_notes, k_notes = run_ollama_vlm_audit(resolved_ollama_model, args.ollama_url, vlm_clips, vlm_cuts, rubric_checks=rubric_checks)
+            except Exception as exc:
+                print(f"[WARN] Ollama VLM audit failed ({exc}); falling back to local Transformers Qwen3-VL.", file=sys.stderr)
+                use_ollama = False
+        if not use_ollama:
             vlm_device = pick_device(args.device, min_free_gb=9.5)
             c_notes, k_notes = run_local_vlm_audit(Path(args.vlm_model_dir), vlm_clips, vlm_cuts, vlm_device, rubric_checks=rubric_checks)
         for res in clip_results:

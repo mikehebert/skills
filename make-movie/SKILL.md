@@ -138,17 +138,20 @@ First call `free_memory(unload_models=True)` in `comfy-mcp` if ComfyUI still hol
 | **Cross-clip `luma_jump` / low `cross_clip_style`** | Exposure or palette drift across shots in the same scene | Verify `[STYLE_TAG]` and `REF-*` conditioning; color-match in post / shared Adjustment Clip, or re-render outlier clip. **FFmpeg saturation rule:** always use `hue=s=<factor>` (linear YUV scaling) rather than `eq=saturation=` (which shifts TV-range shadow chroma non-linearly and overshoots), and always re-grade from the ungraded raw source rather than stacking passes. |
 | **`Qwen3-VL` `WARN`/`FAIL` (extra limbs, prop teleport, backdrop swap)** | Semantic/anatomy/continuity error missed by embeddings | Fix the cited frame/prompt/anchor issue and re-render the affected clip, then re-run `check_clip_consistency.py` on the updated clip + its neighbors. |
 
-- **Interactive ComfyUI QA Nodes (Optional Graph Inspection):** All backing node packs are installed locally for ad-hoc visual inspection inside ComfyUI: `VHS_LoadVideo` → `VQ_TemporalConsistency` / `VQ_MotionSmoothness` / `VQ_DOVERQuality` (`ComfyUI-VideoQuality-Metrics`), `FaceAnalysisModels` + `FaceEmbedDistance` (`comfyui_faceanalysis`), `Dino_Score-🔬` (`ComfyUI-Image-Evaluation`), `ImageSimilarityScores` (`similarity-score`), and `AILab_QwenVL_Advanced` (`ComfyUI-QwenVL`).
+- **Interactive ComfyUI QA Nodes:** Backing node packs (`ComfyUI-VideoQuality-Metrics`, `comfyui_faceanalysis`, `ComfyUI-Image-Evaluation`, `similarity-score`, `ComfyUI-QwenVL`) are installed locally for optional in-graph inspection.
+- **Local-First Keyframe & Motion QA Routing (Token Budget — see [h3_motion_and_qa_recipes.md](./references/h3_motion_and_qa_recipes.md)):**
+  - Before rendering video from new/edited keyframes or `kfA → kfB` pairs, audit them locally at **0 cloud tokens** with the **`local-visual-qa`** skill (`inspect_local.py` — OpenCV `LAB` deltas, Grounding DINO forbidden/scale checks, and local `Qwen3-VL` rubric checks). **Serialize local GPU VLMs:** never run two `transformers` `Qwen3-VL` processes concurrently on 16 GB VRAM (`2 × ~8.9 GB` spills over PCIe and stalls `10×` slower).
+  - When escalating video motion review to cloud vision, use `VideoOptions={"FPS": 2, "MediaResolution": "low", "ContentLayers": ["frames"]}` for silent/foley clips (~6× fewer tokens), reserving `FPS: 4, ["frames", "audio"]` for `<d>` dialogue lip-sync checks.
+  - Keep canonical clip slugs (`NN_Sxx_slug.mp4` matching `prompts/clips/<model>/<scene>/`) unchanged across re-renders so glob-based preview stitchers never concatenate duplicate takes.
+- **Proven H3 Motion & Keyframe Pitfalls** (full recipes in **[h3_motion_and_qa_recipes.md](./references/h3_motion_and_qa_recipes.md)**):
+  1. **Dialogue dead-air gibberish (`Ref2VA + <Audio N>`):** `>2s` of silent pre-speech or mid-clip dead air in 6-step Flex `Ref2VA` triggers hallucinated prefix murmurs or reference-audio bleed. Match `17k+5` duration tightly to word count (`~2.2–2.5 words/s` + `0.5–0.8s` closed-lip tail).
+  2. **`FL2VA` stride calibration & static-obstacle permanence:** Under-displacing a walking subject in `kfB` (`~2` steps over `5–6s`) causes mid-clip split-leg freezes/stutters; displace `~1.0–1.2 strides/s` (`5–6` strides in `5.17s`) or depict a deliberate stop onto planted feet. Always verify `kfB` did not erase static foreground beams/rails the character stepped off (causes prop-to-leg morphing).
+  3. **Exit alpha-dissolve & painted 2D shockwave rings:** Never erase an exiting character onto an empty background in `FL2VA` `kfB` (causes ghostly in-place transparency fade; keep them 100% solid walked deeper in perspective). Never paint a 2D circular blast ring or frozen mid-billow cape inside `kfB` (parks frozen mid-air for `~1.25s`; make `kfB` the post-wave settled state after the wave clears off-screen).
+  4. **Multi-entity freeze vs. nocturnal pull-out drift:** Promote secondary wisps/extras out of parentheses into an explicit `<Subject 2>` with continuous motion verbs in `Ref2VA` so speaker attention doesn't freeze them. When unpinned `Ref2VA` pull-outs brighten night scenes to day or animate unwanted walking legs on stationary wisps, use a deterministic `94% → 100%` Lanczos zoom-out `FL2VA` pair derived from the single locked keyframe.
 
-### 3. Required Nodes & Models Summary (From-Scratch Reinstall)
+### 3. Required Nodes & Models (From-Scratch Reinstall)
 
-Full versions, exact filenames, post-install patches (`openai-clip`, `laion_nodes.py` relative import), and a one-shot QA model prefetch script live in **[requirements_and_setup.md](./references/requirements_and_setup.md)**. Core inventory:
-
-- **7 ComfyUI Custom Node Packs:** `ComfyUI-MiniMaxH3Mod`, `ComfyUI-VideoQuality-Metrics`, `comfyui_faceanalysis`, `ComfyUI-Image-Evaluation`, `similarity-score`, `ComfyUI-QwenVL`, `comfyui-videohelpersuite`.
-- **Core Generation Models (`ComfyUI/models` or `ComfyUI-Shared/models`):** `minimax_h3_ref2va_pruned_int8_convrot.safetensors`, `minimax_h3_fl2va_pruned_int8_convrot.safetensors`, `pika_h3_flex_ref2va_v1_bf16.safetensors`, `pika_h3_flex_fl2va_v1_bf16.safetensors`, `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`, `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`, `minimax_h3_video_vae_int8_convrot.safetensors`, `minimax_h3_audio_vae_fp32.safetensors`.
-- **Hero Upscalers (Recommended):** `minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors`, `seedvr2_7b_int8_convrot.safetensors` (default hero; fast fallback: `seedvr2_3b_int8_convrot.safetensors`) + `seedvr2_ema_vae_fp16.safetensors`.
-- **Consistency QA Models:** `models/LLM/Qwen/Qwen3-VL-4B-Instruct/` (default native BF16; optional `Qwen3-VL-8B-Instruct-FP8/`), `models/insightface/models/buffalo_l/`, `~/.cache/video_quality_metrics/dover/DOVER.pth`, plus cached `RAFT-Small`, `Swin-T`, `R3D-18`, `facebook/dinov2-base`, `facebook/dino-vits16`, `openai/clip-vit-base-patch16`, OpenAI CLIP `ViT-B/32`, and `lpips` AlexNet.
-- **Verify anytime:** Run [verify_environment.py](./scripts/verify_environment.py) via ComfyUI's `.venv` Python.
+Exact custom node packs, model filenames (`ComfyUI/models` or `ComfyUI-Shared/models`), post-install patches, and QA model prefetch commands live in **[requirements_and_setup.md](./references/requirements_and_setup.md)**; run [verify_environment.py](./scripts/verify_environment.py) via ComfyUI's `.venv` Python anytime to verify.
 
 ## Single-Clip Workflow
 
@@ -179,74 +182,22 @@ Full versions, exact filenames, post-install patches (`openai-clip`, `laion_node
    - **Pre-handoff local consistency check & self-correction:** For `previz` clips (`clips_previz/`), skip QA and `free_memory` so H3 weights stay warm in VRAM, and record the seed for promotion to `draft`. For `draft` and `hero` clips, call `free_memory(unload_models=True)` if VRAM is tight, run [check_clip_consistency.py](./scripts/check_clip_consistency.py) (`--clips "<clip.mp4>" --run-vlm flagged`), and inspect the contact sheet with `read_file`. If QA flags flicker, unintended mid-clip cuts, drift, or missed keyframe landing, apply the matching correction from the playbook above (up to 2–3 retries) before presenting the clip.
    - Return clickable `file://` links to the `.mp4`, contact sheet, QA summary (if any corrections were applied), and any generated reference images, and ask whether the user wants to iterate on the draft or run a **hero pass** (latent upscale, SeedVR2 upscale, or 20–30 step base MiniMax H3).
 
-## Prompt Writing (Official MiniMax-H3 Guides)
+## Prompt Writing Quick Reference & Provenance
 
-Prefer the **`h3-prompt-writing`** skill (and any matching MiniMax H3 style skill listed in the Scope Router) for MiniMax H3 / Pika H3 Flex prompts. Always follow the official MiniMax-H3 prompting guides when writing video/audio prompts (applies to both Pika H3 Flex drafts and MiniMax H3 base hero passes):
+Use the **`h3-prompt-writing`** skill and bundled official guides ([VIDEO_PROMPT_WRITING_GUIDE_base_en.md](./references/VIDEO_PROMPT_WRITING_GUIDE_base_en.md) for `T2VA`/`I2VA`/`FL2VA`/`L2VA`; [VIDEO_PROMPT_WRITING_GUIDE_ref_en.md](./references/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) for `Ref2VA`) whenever authoring prompts:
 
-- **Base modes (`T2VA` / `I2VA` / `FL2VA` / `L2VA`):** [Official MiniMax-H3 Prompt Writing Guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md) — bundled locally at [VIDEO_PROMPT_WRITING_GUIDE_base_en.md](./references/VIDEO_PROMPT_WRITING_GUIDE_base_en.md). Read the local reference before writing multi-shot, keyframe, dialogue, or complex audio prompts.
-- **Full-Reference mode (`Ref2VA` / `R2V`):** [Official MiniMax-H3 Full-Reference Guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) — bundled locally at [VIDEO_PROMPT_WRITING_GUIDE_ref_en.md](./references/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md). Shares the base guide's shot, camera, speaker/dialogue, on-screen text, and sound rules.
-
-### 1. Base Mode Format (`T2VA` / `I2VA` / `FL2VA` / `L2VA`)
-
-Use this format for `video_pika_h3_flex_t2v`, `video_pika_h3_flex_fl2va`, `video_minimax_h3_t2v`, and `video_minimax_h3_i2v`.
-
-- **Part 1 — Alignment instruction** (must be line 1, followed by one blank line; `N` = final shot index, `S.SS` = actual `17k+5` quantized clip duration to exactly two decimal places — see table above):
-  - **T2VA:** Omit Part 1; start directly with `integrated_multimodal_description:`.
+- **Base modes (`T2VA` / `I2VA` / `FL2VA` / `L2VA`):** Line 1 alignment header (`S.SS` = exact `17k+5` quantized duration to 2 decimals; omit on `T2VA`), blank line, then `integrated_multimodal_description: [Shot 1] <Style + action>`, `overall_soundscape:`, and `non_diegetic_music:`:
   - **I2VA:** `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.`
   - **FL2VA:** `How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot N) aligns with the S.SS-second mark of the target video.`
   - **L2VA:** `How the reference pictures align with the target video — <Picture 1> (from [Shot N]) aligns with the S.SS-second mark of the target video.`
-- **Part 2 — Three core fields:**
-  ```text
-  integrated_multimodal_description: [Shot 1] ...
-
-  overall_soundscape: ...
-
-  non_diegetic_music: ...
-  ```
-- **Keyframe paths:**
-  - **I2VA:** first-frame anchor (`<Picture 1>` at `0.00s` in `[Shot 1]`) -> action onset -> continuous development -> result/reaction; preserve identity, clothing, colors, objects, and spatial layout.
-  - **FL2VA:** first-frame state -> observable intermediate changes -> progressively narrowing differences -> last-frame state. Prefer a single shot (`[Shot 1]`) for smooth interpolation unless multi-shot is explicitly requested; land on `Picture 2` by the end of `[Shot N]`.
-  - **L2VA:** plausible preceding state -> explicit action and transition path -> gradual convergence -> last-frame landing on `<Picture 1>` in `[Shot N]`.
-
-### 2. Full-Reference Mode Format (`Ref2VA` / `R2V`)
-
-Use this format for `video_pika_h3_flex_ref2va` and `video_minimax_h3_r2v` (see [VIDEO_PROMPT_WRITING_GUIDE_ref_en.md](./references/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) for full details):
-
-- Six sections in order:
-  1. `subject_definitions:` — define `<Subject N>` for reusable characters/scenes/styles (cite source `<Picture N>` inside `<Subject N>` instead of creating a standalone `<Picture N>` unless it is a concrete frame/storyboard anchor; also define `<Video N>` / `<Audio N>` when used). Explicitly note elements to preserve and avoid unwanted reference studio backdrops.
-  2. `summary:` — short English paragraph starting with a bracketed task-type prefix (`[reference generation]`, `[keyframe completion]`, `[video editing]`, `[video continuation]`, `[audio reuse]`, `[audio reference]`, joined with ` + ` when combined).
-  3. `retention_analysis:` — one line per label using fixed markers (`fully_preserved`, `partially_preserved`, `attribute_transfer`, `weak_reference` for visuals; `fully_copy`, `partially_copy`, `reference`, `weak_reference` for audio).
-  4. `detailed_description:` — establish overall style in 1–2 English sentences *before* `[Shot 1]` (unlike Base mode, where style follows `[Shot 1]`), then describe shots in playback order (~350–500 words for generation), using `<Subject N> (Sx)` when a referenced subject speaks.
-  5. `overall_soundscape:`
-  6. `non_diegetic_music:`
-
-### 3. Shared Rules (Base & Full-Reference)
-
-- **Shots & cuts:** Start `[Shot 1]` with style (e.g., `Live-action, cinematic`, `2D-animated`, `3D CG`, `claymation`, `watercolor`, `vintage film`) and initial composition (in Base mode) and **no timestamp**. Start later shots with sequential numbers and strictly increasing cut timestamps inside clip duration: `[Shot 2] At 00:03.500, the camera cuts to...` (or `the shot cuts to` / `transitions to` / `changes to` / `switches to`). Prefer camera motion over a cut for small distance/angle shifts.
-- **Camera motion (`Motion Type + Amplitude + Speed` in natural English prose, never stacked tags):**
-  - Motion types: `Zoom In / Zoom Out`, `Push In / Pull Out`, `Pan Left / Pan Right`, `Truck Left / Truck Right`, `Tilt Up / Tilt Down`, `Pedestal Up / Pedestal Down`, `Arc Shot`, `Tracking Shot`, `Static Shot`, `Shake Slightly / Shake Strongly`, `POV`, `Roll Clockwise / Roll Counterclockwise`.
-  - Optional amplitude (`with small amplitude`, `with large amplitude`) and speed (`at slow speed`, `at fast speed`); omit medium amplitude and normal speed.
-  - Example: `The camera pushes in with small amplitude at slow speed toward the folded letter in her hands.`
-- **Speakers, dialogue, singing & voiceover:**
-  - Assign stable IDs `(S1)`, `(S2)` only to vocalizing sources (unison: `(S1,S2)`); keep IDs consistent across shots. Establish visual/vocal traits outside `<d>` on first appearance.
-  - Inside `<d>`, put only the language tag and verbatim user-provided words/punctuation (do not translate or rewrite): `<d>[English] I get off at the next station.</d>`.
-  - Voiceover: use `says in an off-screen voiceover:` and immediately after `</d>` state that the on-screen character's lips remain closed (e.g., `while his lips remain completely closed`).
-  - Use `<scenetrans>` at both connecting points + an explicit continuity phrase (e.g., `continues seamlessly across the cut`) when a line crosses a cut; use `<cutoff>` when speech is truncated at clip end.
-- **On-screen text:** Enclose visible signs, banners, labels, subtitles, or neon text in English double quotes `"..."`, preserving original text and punctuation verbatim without translation.
-- **Positive phrasing & micro-scale prop restraint:** Never describe unwanted particles or motion negatively (e.g., *"no falling ash"*, *"no rain"*, *"no sparks"*) — video models frequently hallucinate the named element. Describe the desired state positively instead (*"still, clear night air; motionless ash settled on the ground"*), or use locked `FL2VA` (`first_frame == last_frame`) if `Ref2VA` persists in inventing environmental motion on a static composition. Similarly, avoid forceful motion adjectives (*"vigorously"*, *"prominently"*) on tiny distant objects (`~4–8 px` tall in a wide/aerial shot) — H3 frequently **inflates tiny props 2–4× larger** to visibly satisfy the prompt; inspect zoomed 1:1 crops and use locked-tripod compositing when strict miniature scale must hold.
-- **`overall_soundscape`:** 1–4 English sentences in one continuous paragraph covering ambient, physical action, and non-verbal human sounds across the clip. Never repeat dialogue, singing, or diegetic music here. Use `N/A` only when explicit complete silence is requested. For multi-shot films using a separate `A2` scene ambience bed (see [multi_clip_production.md](./references/multi_clip_production.md)), favor dry, close, action-synced spot foley and keep continuous background wash subtle on dialogue shots.
-- **`non_diegetic_music`:** 1–3 English sentences describing audience-only score by instrumentation, tempo, rhythm, and dynamic changes — do not use abstract mood words or explain emotional function. Put diegetic music (radio, singing, instruments) in the main visual description. Use `N/A` when there is no score.
-
-### 4. In-Workspace Prompt Tracking (Model-Scoped)
-
-- **Never rely solely on scratch workflow JSONs for prompt provenance.** Per-conversation `scratch/` directories are fragile and hard to browse or diff.
-- **Recommended layout:** Save every active clip's exact prompt inside the project workspace under `prompts/clips/<model>/<scene>/<NN_Sxx_slug>.md` — for MiniMax H3 / Pika H3 Flex, use **`prompts/clips/minimax-h3/<scene>/<NN_Sxx_slug>.md`** (with a `README.md` index table). Grouping by `<model>` lets future ports or A/B conversions for other video models live cleanly beside `minimax-h3/`.
-- **Suggested format:** YAML frontmatter recording `shot`, `scene`, `clip_file`, `model`, `mode`, `duration_s`, `resolution`, `fps`, `audio`, `seed`, `ref_images`, `ref_audios`, and `source_workflow`, followed by the verbatim prompt text.
-- Whenever a clip is rendered or revised, update its matching `prompts/clips/<model>/` file alongside `edit_order.md` and `render_log.json`.
-- **When retrofitting prompts from existing ComfyUI workflow JSONs:** Handle all three layouts — (1) API format (`MiniMaxH3*.inputs.prompt`, following linked `[node_id, slot]` sources), (2) UI linked format (`MiniMaxH3*` `prompt` input linked to `PrimitiveStringMultiline`), and (3) UI inline/subgraph format (`widgets_values[0]` on `MiniMaxH3*` inside `nodes` or `definitions.subgraphs`). Exclude `audio_vae` when collecting `ref_audios` links.
+- **Full-Reference (`Ref2VA`):** Six sections in strict order: `subject_definitions:` (`<Subject N>`, `<Audio N>`), `summary:` (`[reference generation]`, `+ [audio reference]`), `retention_analysis:` (`fully_preserved` / `reference`), `detailed_description:` (1–2 style sentences *before* `[Shot 1]`, using `<Subject N> (Sx)` when speaking), `overall_soundscape:`, `non_diegetic_music:`.
+- **Core shared rules:**
+  - **Camera motion:** Natural English `Motion Type + Amplitude + Speed` (e.g., `pushes in with small amplitude at slow speed`; `Static Shot`), never stacked tags.
+  - **Dialogue & V.O.:** Assign `(S1)`, `(S2)` only to vocalizing sources; wrap verbatim lines as `<d>[English] ...</d>`. For V.O. (`says in an off-screen voiceover:`) or silent shots, explicitly state that on-screen lips remain closed (`while his lips remain completely closed and silent`).
+  - **Positive phrasing & miniature-prop restraint:** State desired calm states positively (never `"no rain"` / `"no sparks"`, which induces hallucination), and avoid forceful motion verbs (`"vigorously"`) on tiny `4–8 px` background props (causes 2–4× scale inflation).
+  - **Audio fields:** Keep `overall_soundscape:` to 1–4 dry foley/ambient sentences (never repeat dialogue); set `non_diegetic_music: N/A` whenever score is absent or mixed externally.
+- **In-workspace prompt tracking:** Save every active clip's YAML frontmatter (`shot`, `scene`, `clip_file`, `model`, `mode`, `duration_s`, `resolution`, `fps`, `audio`, `seed`, `ref_images`, `ref_audios`, `source_workflow`) + verbatim prompt under **`prompts/clips/minimax-h3/<scene>/<NN_Sxx_slug>.md`** (with `README.md` index) and keep it synced alongside `edit_order.md` and `render_log.json` (handle API, UI-linked `PrimitiveStringMultiline`, and subgraph `widgets_values[0]` JSON layouts; exclude `audio_vae` from `ref_audios`).
 
 ## Git & Large Media Hygiene (GitHub / Git LFS)
 
-- **Configure Git LFS before committing media:** For any project backed by Git/GitHub, run `git lfs install` and track `*.mp4` and `*.wav` in `.gitattributes` (`git lfs track "*.mp4"` and `git lfs track "*.wav"`) so large video/audio files don't hit GitHub's 100 MB file limit or bloat clone history.
-- **Ignore previz, drafts, previews, and archives:** Add `clips_previz/`, `clips_draft/`, `*_preview.mp4`, `archive/`, and `**/archive/` to `.gitignore` to avoid burning through GitHub's 10 GB LFS storage / 10 GB/month bandwidth quota on throwaway renders.
-- **Retroactive cleanup (if already committed):** If drafts/previews or large `.mp4`/`.wav` files were already committed without LFS, strip ignored paths from history (`git filter-branch` or `git filter-repo`), run `git lfs migrate import --include="*.mp4,*.wav" --everything`, and force-push (`git push --force origin <branch>`).
+Configure `git lfs install` (`git lfs track "*.mp4"` and `"*.wav"`) before committing media, and add `clips_previz/`, `clips_draft/`, `*_preview.mp4`, `archive/`, and `**/archive/` to `.gitignore` so throwaway renders never bloat history or LFS quota.
